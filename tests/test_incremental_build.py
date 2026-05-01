@@ -371,3 +371,251 @@ def test_ivf_multiple_incremental_no_duplicates(tmp_path):
     assert len(stale_ids) == 0, (
         f"passages.jsonl has {len(stale_ids)} stale entries not in offset_map: {stale_ids[:5]}"
     )
+
+
+@pytest.mark.skipif(
+    os.environ.get("CI") == "true",
+    reason="Skip in CI to avoid embedding/model load",
+)
+def test_hnsw_incremental_modify_file_soft_delete(tmp_path):
+    """
+    HNSW incremental update with file modification (soft-delete).
+
+    This test verifies the HNSW soft-delete incremental update feature:
+    1. Build initial index with two files
+    2. Modify one file's content
+    3. Run incremental build (without --force)
+    4. Verify:
+       - Old file content is still searchable
+       - Modified file's new content is searchable
+       - Modified file's old content is NOT searchable
+
+    This uses the soft-delete mechanism for HNSW:
+    - Old chunks are removed from passages.jsonl and offset_map
+    - Vector index retains "dead" entries but they are filtered during search
+      (because PassageManager.get_passage() raises KeyError for removed IDs)
+    """
+    import asyncio
+    import pickle
+
+    from leann.api import LeannSearcher
+    from leann.cli import LeannCLI
+
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+
+    unique_phrase_file_a = "UNIQUE_HNSW_TEST_ALPHA_12345"
+    unique_phrase_file_b_v1 = "UNIQUE_HNSW_TEST_BRAVO_V1_67890"
+    unique_phrase_file_b_v2 = "UNIQUE_HNSW_TEST_BRAVO_V2_ABCDE"
+
+    (docs_dir / "a.txt").write_text(
+        f"File A content.\n\n{unique_phrase_file_a}\n\nEnd of file A.",
+        encoding="utf-8",
+    )
+    (docs_dir / "b.txt").write_text(
+        f"File B version 1.\n\n{unique_phrase_file_b_v1}\n\nEnd of version 1.",
+        encoding="utf-8",
+    )
+
+    cli = LeannCLI()
+    cli.indexes_dir = tmp_path / ".leann" / "indexes"
+    cli.indexes_dir.mkdir(parents=True, exist_ok=True)
+    index_name = "hnsw_incr_modify_test"
+    index_dir = cli.indexes_dir / index_name
+    index_path = cli.get_index_path(index_name)
+
+    parser = cli.create_parser()
+    initial_build_args = [
+        "build",
+        index_name,
+        "--docs",
+        str(docs_dir),
+        "--backend-name",
+        "hnsw",
+        "--no-compact",
+        "--embedding-model",
+        "all-MiniLM-L6-v2",
+        "--embedding-mode",
+        "sentence-transformers",
+        "--force",
+    ]
+    asyncio.run(cli.build_index(parser.parse_args(initial_build_args)))
+
+    assert index_dir.exists()
+    assert (index_dir / "documents.leann.meta.json").exists()
+
+    searcher = LeannSearcher(index_path)
+    results_a = searcher.search(unique_phrase_file_a, top_k=5)
+    searcher.cleanup()
+    assert any(unique_phrase_file_a in r.text for r in results_a), (
+        "File A content should be searchable after initial build"
+    )
+
+    searcher = LeannSearcher(index_path)
+    results_b_v1 = searcher.search(unique_phrase_file_b_v1, top_k=5)
+    searcher.cleanup()
+    assert any(unique_phrase_file_b_v1 in r.text for r in results_b_v1), (
+        "File B v1 content should be searchable after initial build"
+    )
+
+    (docs_dir / "b.txt").write_text(
+        f"File B version 2.\n\n{unique_phrase_file_b_v2}\n\nEnd of version 2.",
+        encoding="utf-8",
+    )
+
+    incremental_build_args = [
+        "build",
+        index_name,
+        "--docs",
+        str(docs_dir),
+        "--backend-name",
+        "hnsw",
+        "--no-compact",
+        "--embedding-model",
+        "all-MiniLM-L6-v2",
+        "--embedding-mode",
+        "sentence-transformers",
+    ]
+    asyncio.run(cli.build_index(parser.parse_args(incremental_build_args)))
+
+    searcher = LeannSearcher(index_path)
+    results_a_after = searcher.search(unique_phrase_file_a, top_k=5)
+    searcher.cleanup()
+    assert any(unique_phrase_file_a in r.text for r in results_a_after), (
+        "File A content should still be searchable after incremental update"
+    )
+
+    searcher = LeannSearcher(index_path)
+    results_b_v2 = searcher.search(unique_phrase_file_b_v2, top_k=5)
+    searcher.cleanup()
+    assert any(unique_phrase_file_b_v2 in r.text for r in results_b_v2), (
+        "File B v2 content should be searchable after incremental update"
+    )
+
+    searcher = LeannSearcher(index_path)
+    results_b_v1_after = searcher.search(unique_phrase_file_b_v1, top_k=5)
+    searcher.cleanup()
+    assert all(unique_phrase_file_b_v1 not in r.text for r in results_b_v1_after), (
+        "File B v1 content should NOT be searchable after modification"
+    )
+
+    passages_file = index_dir / "documents.leann.passages.jsonl"
+    offset_file = index_dir / "documents.leann.passages.idx"
+    with open(offset_file, "rb") as f:
+        offset_map = pickle.load(f)
+    live_ids = set(offset_map.keys())
+
+    jsonl_ids = []
+    with open(passages_file, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            import json
+
+            data = json.loads(line)
+            jsonl_ids.append(data["id"])
+            if unique_phrase_file_b_v1 in data["text"]:
+                pytest.fail(f"Old v1 content found in passages.jsonl: {data['id']}")
+
+    stale_ids = [pid for pid in jsonl_ids if pid not in live_ids]
+    assert len(stale_ids) == 0, (
+        f"passages.jsonl has {len(stale_ids)} stale entries not in offset_map: {stale_ids[:5]}"
+    )
+
+
+@pytest.mark.skipif(
+    os.environ.get("CI") == "true",
+    reason="Skip in CI to avoid embedding/model load",
+)
+def test_hnsw_incremental_remove_file_soft_delete(tmp_path):
+    """
+    HNSW incremental update with file removal (soft-delete).
+
+    This test verifies that when a file is removed from the source directory,
+    the HNSW incremental update properly removes its chunks from the index
+    using the soft-delete mechanism.
+    """
+    import asyncio
+
+    from leann.api import LeannSearcher
+    from leann.cli import LeannCLI
+
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+
+    phrase_keep = "KEEP_THIS_FILE_999"
+    phrase_remove = "REMOVE_THIS_FILE_888"
+
+    (docs_dir / "keep.txt").write_text(
+        f"This file stays.\n\n{phrase_keep}\n\nWill remain in index.",
+        encoding="utf-8",
+    )
+    (docs_dir / "remove.txt").write_text(
+        f"This file will be deleted.\n\n{phrase_remove}\n\nWill be removed from index.",
+        encoding="utf-8",
+    )
+
+    cli = LeannCLI()
+    cli.indexes_dir = tmp_path / ".leann" / "indexes"
+    cli.indexes_dir.mkdir(parents=True, exist_ok=True)
+    index_name = "hnsw_incr_remove_test"
+    index_path = cli.get_index_path(index_name)
+
+    parser = cli.create_parser()
+    initial_args = [
+        "build",
+        index_name,
+        "--docs",
+        str(docs_dir),
+        "--backend-name",
+        "hnsw",
+        "--no-compact",
+        "--embedding-model",
+        "all-MiniLM-L6-v2",
+        "--embedding-mode",
+        "sentence-transformers",
+        "--force",
+    ]
+    asyncio.run(cli.build_index(parser.parse_args(initial_args)))
+
+    searcher = LeannSearcher(index_path)
+    results_keep = searcher.search(phrase_keep, top_k=5)
+    searcher.cleanup()
+    assert any(phrase_keep in r.text for r in results_keep)
+
+    searcher = LeannSearcher(index_path)
+    results_remove = searcher.search(phrase_remove, top_k=5)
+    searcher.cleanup()
+    assert any(phrase_remove in r.text for r in results_remove)
+
+    (docs_dir / "remove.txt").unlink()
+
+    incremental_args = [
+        "build",
+        index_name,
+        "--docs",
+        str(docs_dir),
+        "--backend-name",
+        "hnsw",
+        "--no-compact",
+        "--embedding-model",
+        "all-MiniLM-L6-v2",
+        "--embedding-mode",
+        "sentence-transformers",
+    ]
+    asyncio.run(cli.build_index(parser.parse_args(incremental_args)))
+
+    searcher = LeannSearcher(index_path)
+    results_keep_after = searcher.search(phrase_keep, top_k=5)
+    searcher.cleanup()
+    assert any(phrase_keep in r.text for r in results_keep_after), (
+        "Kept file should still be searchable"
+    )
+
+    searcher = LeannSearcher(index_path)
+    results_remove_after = searcher.search(phrase_remove, top_k=5)
+    searcher.cleanup()
+    assert all(phrase_remove not in r.text for r in results_remove_after), (
+        "Removed file content should NOT be searchable"
+    )

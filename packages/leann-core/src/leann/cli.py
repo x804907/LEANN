@@ -1928,6 +1928,91 @@ Examples:
                 keys.append(candidate)
         return keys
 
+    def _incremental_hnsw_update(
+        self,
+        index_path: str,
+        index_dir: Path,
+        all_texts: list[dict],
+        args,
+        new_paths: set[str],
+        removed_paths: set[str],
+        modified_paths: set[str],
+        sync_roots: list[str],
+    ) -> bool:
+        """HNSW soft-delete incremental update: remove old chunks from passages/offset, add new chunks.
+
+        HNSW does not support in-place vector deletion, so we use a "soft delete" approach:
+        1. Remove old chunk IDs from offset_map and rewrite passages.jsonl (via _compact_passages)
+        2. Add new chunks to the vector index
+        3. "Dead" vectors in the HNSW graph are automatically filtered during search
+           (because PassageManager.get_passage() will raise KeyError for removed IDs)
+        """
+        passages_file = index_dir / "documents.leann.passages.jsonl"
+        offset_file = index_dir / "documents.leann.passages.idx"
+
+        if not offset_file.exists():
+            return False
+
+        with open(offset_file, "rb") as f:
+            offset_map: dict[str, int] = pickle.load(f)
+
+        live_ids = set(offset_map.keys())
+        chunk_ids_by_file = (
+            self._load_chunk_ids_by_file(passages_file, live_ids=live_ids)
+            if passages_file.exists()
+            else {}
+        )
+
+        ids_to_remove: list[str] = []
+        seen_ids: set[str] = set()
+        for p in modified_paths | removed_paths:
+            for key in self._path_lookup_keys(p, sync_roots):
+                for pid in chunk_ids_by_file.get(key, []):
+                    if pid not in seen_ids:
+                        seen_ids.add(pid)
+                        ids_to_remove.append(pid)
+
+        changed_paths = new_paths | modified_paths
+        path_set: set[str] = set()
+        for p in changed_paths:
+            path_set.update(self._path_lookup_keys(p, sync_roots))
+        new_chunks = self._chunks_for_paths(all_texts, path_set)
+        self._assign_unique_chunk_ids(new_chunks)
+
+        if not ids_to_remove and not new_chunks:
+            return False
+
+        parts = []
+        if ids_to_remove:
+            parts.append(f"removing {len(ids_to_remove)} old chunks (soft-delete)")
+        if new_chunks:
+            parts.append(f"adding {len(new_chunks)} new chunks")
+        file_parts = []
+        if new_paths:
+            file_parts.append(f"+{len(new_paths)} added")
+        if modified_paths:
+            file_parts.append(f"~{len(modified_paths)} modified")
+        if removed_paths:
+            file_parts.append(f"-{len(removed_paths)} removed")
+        print(f"Incremental HNSW update ({', '.join(file_parts)}): {', '.join(parts)}...")
+
+        for pid in ids_to_remove:
+            offset_map.pop(pid, None)
+
+        if ids_to_remove and passages_file.exists():
+            from leann.api import LeannBuilder
+
+            LeannBuilder._compact_passages(passages_file, offset_file, offset_map)
+
+        if new_chunks:
+            builder = self._make_incremental_builder(args)
+            for chunk in new_chunks:
+                builder.add_text(chunk["text"], metadata=chunk["metadata"])
+            builder.update_index(index_path)
+
+        print(f"Index updated at {index_path}")
+        return True
+
     def _incremental_ivf_update(
         self,
         index_path: str,
@@ -2237,7 +2322,10 @@ Examples:
 
                 # IVF supports remove+add, so it can handle modified and removed files incrementally
                 can_ivf_update = backend_name == "ivf" and not is_compact and same_embedding
-                # HNSW only supports add (no remove), so it needs add-only changes
+                # HNSW soft-delete update: supports modify/remove via passages/offset rewrite
+                # Vector index retains "dead" entries but they are filtered during search
+                can_hnsw_soft_update = backend_name == "hnsw" and not is_compact and same_embedding
+                # HNSW/IVF add-only: no files modified or removed, just new files
                 can_add_only = (
                     not removed_paths
                     and not modified_paths
@@ -2246,7 +2334,7 @@ Examples:
                     and same_embedding
                 )
 
-                # Remove-only fast path: no load/chunk, just remove IDs from index
+                # Remove-only fast path: no load/chunk, just remove IDs from index (IVF only)
                 if can_ivf_update and removed_paths and not new_paths and not modified_paths:
                     result = self._incremental_ivf_remove_only(
                         index_path, index_dir, removed_paths, args
@@ -2286,12 +2374,35 @@ Examples:
                     args=args,
                 )
                 # Proceed even when all_texts is empty (e.g. file emptied): we still need to remove old chunks
-                if not all_texts and not (can_ivf_update and (modified_paths or removed_paths)):
+                can_remove_only = (can_ivf_update or can_hnsw_soft_update) and (modified_paths or removed_paths)
+                if not all_texts and not can_remove_only:
                     print("No documents found")
                     return
 
                 if can_ivf_update and (new_paths or modified_paths or removed_paths):
                     result = self._incremental_ivf_update(
+                        index_path,
+                        index_dir,
+                        all_texts,
+                        args,
+                        new_paths,
+                        removed_paths,
+                        modified_paths,
+                        roots,
+                    )
+                    if result:
+                        self._commit_synchronizers(synchronizers)
+                        self._write_sync_config(
+                            index_dir,
+                            self._resolve_sync_roots(docs_paths),
+                            self._parse_file_types(args.file_types),
+                            self._sync_ignore_patterns(args.include_hidden),
+                        )
+                        self.register_project_dir()
+                        return
+
+                elif can_hnsw_soft_update and (new_paths or modified_paths or removed_paths):
+                    result = self._incremental_hnsw_update(
                         index_path,
                         index_dir,
                         all_texts,
