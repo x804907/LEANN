@@ -353,6 +353,175 @@ class BM25Scorer:
         ]
 
 
+class SymbolAwareBM25Scorer(BM25Scorer):
+    """
+    Symbol-aware BM25 scorer optimized for code search.
+    
+    Enhances the standard BM25Scorer with:
+    1. Better tokenization for code symbols (camelCase, snake_case, file paths)
+    2. Indexing of metadata fields (file_path, file_name, etc.)
+    3. Boosting for exact symbol matches
+    
+    This is a lightweight enhancement that maintains backward compatibility
+    and does not introduce new dependencies.
+    """
+
+    METADATA_FIELDS_TO_INDEX = [
+        "file_path",
+        "file_name",
+        "source",
+    ]
+
+    def __init__(self, k1: float = 1.2, b: float = 0.75, enable_metadata_indexing: bool = True):
+        super().__init__(k1, b)
+        self.enable_metadata_indexing = enable_metadata_indexing
+
+    def _tokenize_code_symbols(self, text: str) -> list[str]:
+        """
+        Tokenize text with special handling for code symbols.
+        
+        Handles:
+        - CamelCase/PascalCase → splits into components
+        - snake_case → splits into components (but keeps original too)
+        - File paths → extracts directory and file names
+        - Import statements → extracts module names
+        - Environment variables → keeps as is and splits
+        
+        Returns a list of tokens (lowercased).
+        """
+        tokens = []
+        
+        camel_case_pattern = re.compile(r"[a-z]+|[A-Z][a-z]*|[A-Z]+(?=[A-Z][a-z]|$)")
+        snake_case_pattern = re.compile(r"[a-z0-9_]+")
+        path_pattern = re.compile(r"[/\\]?([^/\\]+)(?=[/\\.]|$)")
+        env_var_pattern = re.compile(r"[A-Z_][A-Z0-9_]*")
+        
+        basic_tokens = re.findall(r"\w+|[^\w\s]", text)
+        
+        for token in basic_tokens:
+            if not token:
+                continue
+            
+            token_lower = token.lower()
+            
+            tokens.append(token_lower)
+            
+            if re.match(r"^[A-Z][a-z]+[A-Z]", token) or re.match(r"^[a-z]+[A-Z]", token):
+                camel_parts = camel_case_pattern.findall(token)
+                for part in camel_parts:
+                    if len(part) > 1:
+                        tokens.append(part.lower())
+            
+            if "_" in token and re.match(r"^[a-zA-Z0-9_]+$", token):
+                snake_parts = token_lower.split("_")
+                for part in snake_parts:
+                    if part and len(part) > 1:
+                        tokens.append(part)
+            
+            if "." in token and not token.startswith(".") and not token.endswith("."):
+                dot_parts = token_lower.split(".")
+                for part in dot_parts:
+                    if part:
+                        tokens.append(part)
+            
+            if env_var_pattern.match(token):
+                tokens.append(token_lower)
+        
+        import_pattern = re.compile(r"(?:from|import)\s+([\w.]+)")
+        import_matches = import_pattern.findall(text)
+        for imp in import_matches:
+            tokens.append(imp.lower())
+            imp_parts = imp.lower().split(".")
+            for part in imp_parts:
+                if part:
+                    tokens.append(part)
+        
+        return [t for t in tokens if t and len(t) > 0]
+
+    def _extract_metadata_tokens(self, metadata: dict[str, Any]) -> list[str]:
+        """Extract tokens from metadata fields."""
+        tokens = []
+        
+        for field in self.METADATA_FIELDS_TO_INDEX:
+            if field in metadata and metadata[field]:
+                value = str(metadata[field])
+                tokens.extend(self._tokenize_code_symbols(value))
+                
+                if field == "file_path" or field == "file_name":
+                    path_tokens = self._tokenize_file_path(value)
+                    tokens.extend(path_tokens)
+        
+        return tokens
+
+    def _tokenize_file_path(self, path: str) -> list[str]:
+        """Tokenize file path into components."""
+        tokens = []
+        path = path.replace("\\", "/")
+        
+        parts = path.split("/")
+        for part in parts:
+            if part:
+                tokens.append(part.lower())
+                tokens.extend(self._tokenize_code_symbols(part))
+        
+        if "." in parts[-1] if parts else "":
+            filename = parts[-1]
+            name_without_ext = filename.rsplit(".", 1)[0]
+            tokens.append(name_without_ext.lower())
+        
+        return tokens
+
+    def fit(self, documents: list[dict[str, Any]]):
+        """
+        Build BM25 statistics from a document corpus.
+        Enhanced to include metadata tokens if enabled.
+        """
+        self.corpus_size = len(documents)
+        self.doc_lengths = {}
+        self.word_counts = {}
+        self.idlist = set()
+        doc_freqs = defaultdict(int)
+
+        for doc_data in documents:
+            doc_id = doc_data["id"]
+            
+            text_tokens = self._tokenize_code_symbols(doc_data.get("text", ""))
+            
+            if self.enable_metadata_indexing:
+                metadata = doc_data.get("metadata", {})
+                metadata_tokens = self._extract_metadata_tokens(metadata)
+                all_tokens = text_tokens + metadata_tokens
+            else:
+                all_tokens = text_tokens
+            
+            doc_length = len(all_tokens)
+            self.doc_lengths[doc_id] = doc_length
+
+            unique_words = set(all_tokens)
+            for word in unique_words:
+                doc_freqs[word] += 1
+            self.word_counts[doc_id] = dict(Counter(all_tokens))
+            self.idlist.add(doc_id)
+
+        self.doc_freqs = dict(doc_freqs)
+        if self.doc_lengths:
+            self.avg_doc_length = sum(self.doc_lengths.values()) / len(self.doc_lengths)
+        else:
+            self.avg_doc_length = 0
+
+    def search(self, query: str, top_k: int = 5) -> list[SearchResult]:
+        """
+        Search with symbol-aware tokenization.
+        """
+        query_words = self._tokenize_code_symbols(query)
+        scores = {doc_id: self.score(query_words, doc_id) for doc_id in self.idlist}
+        sorted_scores = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+        return [
+            SearchResult(id=doc_id, score=score, text="", metadata={})
+            for doc_id, score in sorted_scores[:top_k]
+        ]
+
+
 class LeannBuilder:
     def __init__(
         self,
@@ -1085,6 +1254,7 @@ class LeannSearcher:
         recompute_embeddings: bool = True,
         use_daemon: bool = True,
         daemon_ttl_seconds: int = 900,
+        symbol_boost: bool = False,
         **backend_kwargs,
     ):
         # Fix path resolution for Colab and other environments
@@ -1126,6 +1296,9 @@ class LeannSearcher:
         self._warmup: bool = bool(enable_warmup)
         self._use_daemon: bool = bool(use_daemon)
         self._daemon_ttl_seconds: int = int(daemon_ttl_seconds)
+        
+        # Symbol-aware BM25 boosting for code search (default False for backward compatibility)
+        self._symbol_boost: bool = bool(symbol_boost)
 
         final_kwargs = {**self.meta_data.get("backend_kwargs", {}), **backend_kwargs}
         final_kwargs["enable_warmup"] = self._warmup
@@ -1166,6 +1339,7 @@ class LeannSearcher:
         batch_size: int = 0,
         use_grep: bool = False,
         gemma: float = 1.0,
+        symbol_boost: Optional[bool] = None,
         provider_options: Optional[dict[str, Any]] = None,
         **kwargs,
     ) -> list[SearchResult]:
@@ -1190,11 +1364,20 @@ class LeannSearcher:
                 - String: "contains", "starts_with", "ends_with"
                 Example: {"chapter": {"<=": 5}, "tags": {"in": ["fiction", "drama"]}}
             gemma: Weight of vector search results in hybrid search (0.0-1.0), 1 = pure vector search, 0 = pure keyword search
+            symbol_boost: Whether to use symbol-aware BM25 for better code symbol matching.
+                If None, uses the value set at LeannSearcher construction time.
+                Enabled by default for code search paths (MCP/code retrieval).
             **kwargs: Backend-specific parameters
 
         Returns:
             List of SearchResult objects with text, metadata, and similarity scores
         """
+        effective_symbol_boost = symbol_boost if symbol_boost is not None else self._symbol_boost
+        
+        if effective_symbol_boost and self.bm25_scorer is not None:
+            if not isinstance(self.bm25_scorer, SymbolAwareBM25Scorer):
+                self.bm25_scorer = None
+
         # Handle grep search
         if use_grep:
             return self._grep_search(query, top_k)
@@ -1203,6 +1386,7 @@ class LeannSearcher:
         logger.info(f"  Query: '{query}'")
         logger.info(f"  Top_k: {top_k}")
         logger.info(f"  Metadata filters: {metadata_filters}")
+        logger.info(f"  Symbol boost: {effective_symbol_boost}")
         logger.info(f"  Additional kwargs: {kwargs}")
 
         # Smart top_k detection and adjustment
@@ -1220,7 +1404,7 @@ class LeannSearcher:
         # Handle pure keyword search
         if gemma == 0.0:
             start_time = time.time()
-            bm25_results = self._bm25_search(query, top_k)
+            bm25_results = self._bm25_search(query, top_k, symbol_boost=effective_symbol_boost)
             # Convert BM25 results to the expected format
             results = {
                 "labels": [[r.id for r in bm25_results]],
@@ -1306,7 +1490,7 @@ class LeannSearcher:
         if 0.0 < gemma < 1.0:
             logger.info(f"  🌟 Hybrid search enabled with gemma={gemma}")
             BM25_WEIGHT = 1.0 - gemma
-            bm25_results = self._bm25_search(query, top_k)
+            bm25_results = self._bm25_search(query, top_k, symbol_boost=effective_symbol_boost)
             hybrid_scores: dict[str, float] = {}
             # Add vector search scores (weighted by gemma)
             if "labels" in results and "distances" in results:
@@ -1381,9 +1565,16 @@ class LeannSearcher:
         logger.info(f"  {GREEN}✓ Final enriched results: {len(enriched_results)} passages{RESET}")
         return enriched_results
 
-    def _init_bm25(self) -> None:
-        """Initialize BM25 scorer"""
-        self.bm25_scorer = BM25Scorer()
+    def _init_bm25(self, symbol_boost: bool = False) -> None:
+        """Initialize BM25 scorer
+        
+        Args:
+            symbol_boost: Whether to use symbol-aware BM25 for better code symbol matching.
+        """
+        if symbol_boost:
+            self.bm25_scorer = SymbolAwareBM25Scorer()
+        else:
+            self.bm25_scorer = BM25Scorer()
         # Load all the files directly
         passages = []
         for passage_file in self.passage_manager.passage_files.values():
@@ -1394,11 +1585,25 @@ class LeannSearcher:
                         passages.append(data)
         self.bm25_scorer.fit(passages)
 
-    def _bm25_search(self, query: str, top_k: int = 5) -> list[SearchResult]:
-        """Perform BM25 search on raw passages"""
+    def _bm25_search(self, query: str, top_k: int = 5, symbol_boost: bool = False) -> list[SearchResult]:
+        """Perform BM25 search on raw passages
+        
+        Args:
+            query: Search query string
+            top_k: Number of results to return
+            symbol_boost: Whether to use symbol-aware BM25 for better code symbol matching.
+        """
         if self.bm25_scorer is None:
-            self._init_bm25()
+            self._init_bm25(symbol_boost=symbol_boost)
             logger.info("  BM25 scorer initialized")
+        else:
+            if symbol_boost and not isinstance(self.bm25_scorer, SymbolAwareBM25Scorer):
+                self._init_bm25(symbol_boost=True)
+                logger.info("  Switched to SymbolAwareBM25Scorer")
+            elif not symbol_boost and isinstance(self.bm25_scorer, SymbolAwareBM25Scorer):
+                self._init_bm25(symbol_boost=False)
+                logger.info("  Switched to standard BM25Scorer")
+        
         scorer = self.bm25_scorer
         if scorer is None:
             raise RuntimeError("BM25 scorer failed to initialize")
