@@ -3,6 +3,7 @@ import os
 import pickle
 from dataclasses import dataclass, field
 from hashlib import sha256
+from pathlib import Path
 from typing import Optional
 
 from llama_index.core import SimpleDirectoryReader
@@ -14,6 +15,14 @@ def hash_data(data: str | bytes):
     if isinstance(data, str):
         data = data.encode()
     return sha256(data).hexdigest()
+
+
+@dataclass
+class FileMeta:
+    """File metadata for incremental change detection."""
+    mtime: float
+    size: int
+    content_hash: str
 
 
 @dataclass
@@ -71,6 +80,13 @@ class MerkleTree:
         return added, removed, modified
 
 
+@dataclass
+class SyncSnapshot:
+    """Complete snapshot for incremental sync, including Merkle tree and file metadata."""
+    tree: MerkleTree
+    file_meta_cache: dict[str, FileMeta] = field(default_factory=dict)
+
+
 class FileSynchronizer:
     def __init__(
         self,
@@ -87,12 +103,37 @@ class FileSynchronizer:
         self.include_extensions = include_extensions
         self._custom_snapshot_path = snapshot_path
         self._pending_tree: Optional[MerkleTree] = None
+        self._pending_file_meta: Optional[dict[str, FileMeta]] = None
         self.tree: Optional[MerkleTree] = None
+        self.file_meta_cache: dict[str, FileMeta] = {}
         if auto_load:
             self.load_snapshot()
 
+    def _get_file_mtime_size(self, file_path: str) -> tuple[Optional[float], Optional[int]]:
+        """Get file modification time and size for quick change detection."""
+        try:
+            stat = os.stat(file_path)
+            return stat.st_mtime, stat.st_size
+        except (OSError, FileNotFoundError):
+            return None, None
+
+    def _should_skip_hash(self, file_path: str, mtime: float, size: int) -> bool:
+        """Check if we can skip hash computation based on cached metadata."""
+        if file_path not in self.file_meta_cache:
+            return False
+        cached = self.file_meta_cache[file_path]
+        return cached.mtime == mtime and cached.size == size
+
     def generate_file_hashes(self):
+        """
+        Generate file content hashes with mtime/size optimization.
+        
+        Uses file modification time and size as a quick check to skip
+        unnecessary content reading and hash computation for unchanged files.
+        """
         file_hashes = {}
+        new_file_meta_cache: dict[str, FileMeta] = {}
+        
         try:
             reader = SimpleDirectoryReader(
                 self.root_dir,
@@ -111,16 +152,32 @@ class FileSynchronizer:
             file_path = file[0].metadata.get("file_path", "")
             if not file_path:
                 continue
+            
+            mtime, size = self._get_file_mtime_size(file_path)
+            
             try:
-                # Combine text from all documents for this file (e.g. multi-page PDFs).
-                # Previously we skipped len(file) > 1, which dropped every such file from
-                # file_hashes — first build then saw "no changes" with an empty index (#290).
+                if mtime is not None and size is not None:
+                    if self._should_skip_hash(file_path, mtime, size):
+                        cached = self.file_meta_cache[file_path]
+                        file_hashes[file_path] = cached.content_hash
+                        new_file_meta_cache[file_path] = cached
+                        continue
+                
                 combined_text = "".join(doc.text for doc in file)
-                file_hashes[file_path] = hash_data(combined_text)
+                content_hash = hash_data(combined_text)
+                file_hashes[file_path] = content_hash
+                
+                if mtime is not None and size is not None:
+                    new_file_meta_cache[file_path] = FileMeta(
+                        mtime=mtime,
+                        size=size,
+                        content_hash=content_hash
+                    )
             except Exception:
                 logger.error(f"Cannot hash file {file_path}")
                 continue
-
+        
+        self._pending_file_meta = new_file_meta_cache
         return file_hashes
 
     def build_merkle_tree(self, file_hashes):
@@ -155,12 +212,18 @@ class FileSynchronizer:
         if self._pending_tree is not None:
             self.tree = self._pending_tree
             self._pending_tree = None
+            if self._pending_file_meta is not None:
+                self.file_meta_cache = self._pending_file_meta
+                self._pending_file_meta = None
             self.save_snapshot()
 
     def create_snapshot(self):
         """Build and persist a snapshot from the current file state (for initial / forced builds)."""
         file_hashes = self.generate_file_hashes()
         self.tree = self.build_merkle_tree(file_hashes)
+        if self._pending_file_meta is not None:
+            self.file_meta_cache = self._pending_file_meta
+            self._pending_file_meta = None
         self.save_snapshot()
 
     def check_for_changes(self) -> tuple[list[str], list[str], list[str]]:
@@ -176,14 +239,43 @@ class FileSynchronizer:
         return f"{self.root_dir}.sync_context.pickle"
 
     def save_snapshot(self):
+        """Save snapshot using SyncSnapshot wrapper for backward compatibility."""
         assert self.tree is not None
 
+        snapshot = SyncSnapshot(
+            tree=self.tree,
+            file_meta_cache=self.file_meta_cache.copy()
+        )
+
         with open(self.snapshot_path, "wb") as f:
-            pickle.dump(self.tree, f)
+            pickle.dump(snapshot, f)
 
     def load_snapshot(self):
+        """
+        Load snapshot with backward compatibility.
+        
+        Supports:
+        - New format: SyncSnapshot (with tree and file_meta_cache)
+        - Old format: MerkleTree only (no file_meta_cache)
+        """
         try:
             with open(self.snapshot_path, "rb") as f:
-                self.tree = pickle.load(f)
+                data = pickle.load(f)
+            
+            if isinstance(data, SyncSnapshot):
+                self.tree = data.tree
+                self.file_meta_cache = data.file_meta_cache
+            elif isinstance(data, MerkleTree):
+                self.tree = data
+                self.file_meta_cache = {}
+            else:
+                logger.warning(f"Unexpected snapshot format: {type(data)}")
+                self.tree = None
+                self.file_meta_cache = {}
         except FileNotFoundError:
             self.tree = None
+            self.file_meta_cache = {}
+        except Exception as e:
+            logger.error(f"Failed to load snapshot: {e}")
+            self.tree = None
+            self.file_meta_cache = {}
