@@ -60,6 +60,18 @@ def handle_request(request):
                                     "maximum": 128,
                                     "description": "Search complexity level. Use 16-32 for fast searches (recommended), 64+ for higher precision when needed.",
                                 },
+                                "gemma": {
+                                    "type": "number",
+                                    "default": 1.0,
+                                    "minimum": 0.0,
+                                    "maximum": 1.0,
+                                    "description": "Weight of vector search in hybrid search (0.0-1.0). 1.0 = pure vector search, 0.0 = pure keyword search. Use values like 0.6 for balanced hybrid search.",
+                                },
+                                "code_search": {
+                                    "type": "boolean",
+                                    "default": False,
+                                    "description": "Enable code symbol-aware search for better matching of function names, class names, variable names, file paths, import names, and environment variables. Recommended when searching for specific code identifiers.",
+                                },
                                 "show_metadata": {
                                     "type": "boolean",
                                     "default": False,
@@ -106,9 +118,12 @@ def handle_request(request):
                     args["query"],
                     f"--top-k={args.get('top_k', 5)}",
                     f"--complexity={args.get('complexity', 32)}",
+                    f"--gemma={args.get('gemma', 1.0)}",
                     "--non-interactive",
                     "--json",
                 ]
+                if args.get("code_search", False):
+                    cmd.append("--code-search")
                 if args.get("show_metadata", False):
                     cmd.append("--show-metadata")
                 result = subprocess.run(cmd, capture_output=True, text=True)

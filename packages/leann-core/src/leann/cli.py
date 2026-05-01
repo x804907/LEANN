@@ -431,6 +431,23 @@ Examples:
             default=True,
             help="Enable/disable warmup when starting embedding server (default: enabled)",
         )
+        search_parser.add_argument(
+            "--gemma",
+            type=float,
+            default=1.0,
+            help="Weight of vector search in hybrid search (0.0-1.0). 1.0 = pure vector search, "
+            "0.0 = pure keyword search. Use values between 0 and 1 for hybrid search.",
+        )
+        search_parser.add_argument(
+            "--code-search",
+            "--symbol-aware",
+            dest="code_search",
+            action="store_true",
+            default=False,
+            help="Enable code symbol-aware BM25 search for better matching of function names, "
+            "class names, variable names, file paths, import names, and environment variables. "
+            "Recommended when searching for specific code identifiers.",
+        )
 
         # Warmup command
         warmup_parser = subparsers.add_parser("warmup", help="Warm up an index embedding server")
@@ -2637,6 +2654,8 @@ Examples:
                 prune_ratio=args.prune_ratio,
                 recompute_embeddings=args.recompute_embeddings,
                 pruning_strategy=args.pruning_strategy,
+                gemma=getattr(args, "gemma", 1.0),
+                use_symbol_aware_bm25=getattr(args, "code_search", False),
                 provider_options=provider_options if provider_options else None,
             )
         finally:

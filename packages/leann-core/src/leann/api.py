@@ -1359,6 +1359,7 @@ class LeannSearcher:
         batch_size: int = 0,
         use_grep: bool = False,
         gemma: float = 1.0,
+        use_symbol_aware_bm25: bool = False,
         provider_options: Optional[dict[str, Any]] = None,
         **kwargs,
     ) -> list[SearchResult]:
@@ -1383,6 +1384,9 @@ class LeannSearcher:
                 - String: "contains", "starts_with", "ends_with"
                 Example: {"chapter": {"<=": 5}, "tags": {"in": ["fiction", "drama"]}}
             gemma: Weight of vector search results in hybrid search (0.0-1.0), 1 = pure vector search, 0 = pure keyword search
+            use_symbol_aware_bm25: If True, use SymbolAwareBM25Scorer for BM25/hybrid search.
+                This improves matching of exact function names, class names, variable names,
+                file paths, import names, and environment variables. Default is False.
             **kwargs: Backend-specific parameters
 
         Returns:
@@ -1413,7 +1417,7 @@ class LeannSearcher:
         # Handle pure keyword search
         if gemma == 0.0:
             start_time = time.time()
-            bm25_results = self._bm25_search(query, top_k)
+            bm25_results = self._bm25_search(query, top_k, use_symbol_aware=use_symbol_aware_bm25)
             # Convert BM25 results to the expected format
             results = {
                 "labels": [[r.id for r in bm25_results]],
@@ -1497,9 +1501,9 @@ class LeannSearcher:
 
         # Handle hybrid search
         if 0.0 < gemma < 1.0:
-            logger.info(f"  🌟 Hybrid search enabled with gemma={gemma}")
+            logger.info(f"  🌟 Hybrid search enabled with gemma={gemma}, symbol_aware={use_symbol_aware_bm25}")
             BM25_WEIGHT = 1.0 - gemma
-            bm25_results = self._bm25_search(query, top_k)
+            bm25_results = self._bm25_search(query, top_k, use_symbol_aware=use_symbol_aware_bm25)
             hybrid_scores: dict[str, float] = {}
             # Add vector search scores (weighted by gemma)
             if "labels" in results and "distances" in results:
@@ -1574,9 +1578,17 @@ class LeannSearcher:
         logger.info(f"  {GREEN}✓ Final enriched results: {len(enriched_results)} passages{RESET}")
         return enriched_results
 
-    def _init_bm25(self) -> None:
-        """Initialize BM25 scorer with code symbol awareness"""
-        self.bm25_scorer = SymbolAwareBM25Scorer()
+    def _init_bm25(self, use_symbol_aware: bool = False) -> None:
+        """Initialize BM25 scorer.
+        
+        Args:
+            use_symbol_aware: If True, use SymbolAwareBM25Scorer for code symbol matching.
+                If False (default), use the original BM25Scorer.
+        """
+        if use_symbol_aware:
+            self.bm25_scorer = SymbolAwareBM25Scorer()
+        else:
+            self.bm25_scorer = BM25Scorer()
         passages = []
         for passage_file in self.passage_manager.passage_files.values():
             with open(passage_file, encoding="utf-8") as f:
@@ -1586,11 +1598,25 @@ class LeannSearcher:
                         passages.append(data)
         self.bm25_scorer.fit(passages)
 
-    def _bm25_search(self, query: str, top_k: int = 5) -> list[SearchResult]:
-        """Perform BM25 search on raw passages"""
+    def _bm25_search(self, query: str, top_k: int = 5, use_symbol_aware: bool = False) -> list[SearchResult]:
+        """Perform BM25 search on raw passages.
+        
+        Args:
+            query: Search query string
+            top_k: Number of results to return
+            use_symbol_aware: If True, use SymbolAwareBM25Scorer for code symbol matching.
+                If False (default), use the original BM25Scorer.
+        """
         if self.bm25_scorer is None:
-            self._init_bm25()
-            logger.info("  BM25 scorer initialized")
+            self._init_bm25(use_symbol_aware=use_symbol_aware)
+            logger.info(f"  BM25 scorer initialized (symbol_aware={use_symbol_aware})")
+        elif use_symbol_aware and not isinstance(self.bm25_scorer, SymbolAwareBM25Scorer):
+            self._init_bm25(use_symbol_aware=True)
+            logger.info("  Switched to SymbolAwareBM25Scorer")
+        elif not use_symbol_aware and isinstance(self.bm25_scorer, SymbolAwareBM25Scorer):
+            self._init_bm25(use_symbol_aware=False)
+            logger.info("  Switched to original BM25Scorer")
+        
         scorer = self.bm25_scorer
         if scorer is None:
             raise RuntimeError("BM25 scorer failed to initialize")
